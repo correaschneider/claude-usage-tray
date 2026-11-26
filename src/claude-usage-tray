@@ -19,7 +19,7 @@ import threading
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 POLL_SECONDS = 180          # leitura automática
 MIN_INTERVAL = 60           # intervalo mínimo entre chamadas (inclui o "Atualizar agora")
 BACKOFF_FIRST = 300         # 1º 429 sem Retry-After: espera 5 min, dobrando até
@@ -93,8 +93,8 @@ def _write_icon(tag, sig, svg):
 
 
 def _ordered(limits):
-    """7d por fora/em cima, depois 5h, depois os por modelo."""
-    rank = {"7d": 0, "5h": 1}
+    """Mesma ordem do menu: 5h, 7d, depois os por modelo."""
+    rank = {"5h": 0, "7d": 1}
     return sorted(limits, key=lambda l: rank.get(l["name"], 2))
 
 
@@ -227,7 +227,7 @@ def _fetch_limits():
         name = model or {"session": "5h", "weekly_all": "7d"}.get(kind, kind)
         out.append({"key": f"{kind}-{model or ''}", "name": name,
                     "pct": lim.get("percent"), "resets_at": lim.get("resets_at")})
-    return out, None
+    return _ordered(out), None  # 5h, 7d, por modelo — vale p/ menu e todos os estilos
 
 
 _cache = {}  # path -> (mtime, size, {modelo: tokens}) só das linhas de hoje
@@ -372,7 +372,19 @@ def main_tray():
         inds[key] = {"ind": ind, "menu": menu, "items": [], "radios": radios}
         return inds[key]
 
-    def bar_image(lim):
+    def pad_name(name, names):
+        """Completa com espaços até a largura (em pixels, fonte do menu) do maior nome."""
+        lay = Gtk.Label().create_pango_layout("")
+        def w(t):
+            lay.set_text(t, -1)
+            return lay.get_pixel_size()[0]
+        target = max(w(x) for x in names)
+        out = name
+        while w(out + " ") <= target + w(" ") / 2:
+            out += " "
+        return out
+
+    def bar_image(lim, idx, all_lims):
         from gi.repository import GdkPixbuf
         pct = lim["pct"]
         when = "?"
@@ -381,17 +393,26 @@ def main_tray():
             same = t.date() == datetime.now().astimezone().date()
             when = t.strftime("%H:%M") if same else t.strftime("%a %H:%M")
         import math
-        r, sw, sz = 5.5, 2.6, 16
-        circ = 2 * math.pi * r
-        dash = circ * min(pct or 0, 100) / 100
+        # 3 anéis concêntricos (mesma posição do estilo "rings"); só o da linha fica colorido
+        sz, sw, c = 16, 2.0, 8
+        radii = [7.0, 4.6, 2.2]
+        parts = []
+        for i, r in enumerate(radii[:max(len(all_lims), 1)]):
+            on = i == idx
+            parts.append(f'<circle cx="{c}" cy="{c}" r="{r}" fill="none" '
+                         f'stroke="{"#ffffff33" if on else "#ffffff1a"}" stroke-width="{sw}"/>')
+            if on:
+                circ = 2 * math.pi * r
+                dash = circ * min(pct or 0, 100) / 100
+                parts.append(f'<circle cx="{c}" cy="{c}" r="{r}" fill="none" stroke="{color(pct)}" '
+                             f'stroke-width="{sw}" stroke-linecap="round" '
+                             f'stroke-dasharray="{dash:.2f} {circ:.2f}" transform="rotate(-90 {c} {c})"/>')
         svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{sz}" height="{sz}" viewBox="0 0 {sz} {sz}">'
-               f'<circle cx="8" cy="8" r="{r}" fill="none" stroke="#ffffff33" stroke-width="{sw}"/>'
-               f'<circle cx="8" cy="8" r="{r}" fill="none" stroke="{color(pct)}" stroke-width="{sw}" '
-               f'stroke-linecap="round" stroke-dasharray="{dash:.2f} {circ:.2f}" transform="rotate(-90 8 8)"/></svg>')
-        fname = _write_icon("row" + "".join(ch for ch in lim["key"] if ch.isalnum()), _sig([lim]), svg)
-        size = 10 if len(lim["name"]) <= 2 else 8  # nome longo (Fable) encurta a barra p/ alinhar o fim
+               + "".join(parts) + "</svg>")
+        fname = _write_icon(f"row{idx}" + "".join(ch for ch in lim["key"] if ch.isalnum()), _sig([lim]), svg)
+        size = 8
         n = round(size * min(pct or 0, 100) / 100)
-        label = (f"{lim['name']}   {'▰' * n}{'▱' * (size - n)}   "
+        label = (f"{pad_name(lim['name'], [l['name'] for l in all_lims])}   {'▰' * n}{'▱' * (size - n)}   "
                  f"{'?' if pct is None else f'{pct:.0f}%'} · rst {when}")
         pb = GdkPixbuf.Pixbuf.new_from_file(os.path.join(ICON_DIR, fname + ".svg"))
         return Gtk.Image.new_from_pixbuf(pb), label
@@ -404,7 +425,7 @@ def main_tray():
         for i, line in enumerate(lines):
             if i < len(limits):
                 lim = limits[i]
-                img, label = bar_image(lim)
+                img, label = bar_image(lim, i, limits)
                 it = Gtk.ImageMenuItem(label=label)
                 it.set_image(img); it.set_always_show_image(True)
             else:
