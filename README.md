@@ -61,8 +61,10 @@ It starts automatically on the next login. To start now: `claude-usage-tray &`.
 
 ## How it works
 
-- Every 2 minutes it calls `https://api.anthropic.com/api/oauth/usage` with the OAuth access
+- Every 3 minutes it calls `https://api.anthropic.com/api/oauth/usage` with the OAuth access
   token Claude Code already stored. This endpoint is **undocumented** and may change.
+- Rate limits: at most one call per minute. On HTTP 429 it honours `Retry-After`, otherwise backs off
+  5 → 10 → 20 → 30 min, keeps showing the last good values and greys out *Refresh now* with a countdown.
 - It never refreshes or writes the token. If it shows `relogar`/401, log in to Claude Code again.
 - Token counts come only from local files in `~/.claude/projects/**/*.jsonl`. Nothing else leaves your machine.
 - Icons are generated as SVG in `~/.cache/claude-usage-tray/`.

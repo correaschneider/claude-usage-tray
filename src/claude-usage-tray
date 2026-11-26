@@ -19,8 +19,12 @@ import threading
 import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.0.0"
-POLL_SECONDS = 120
+__version__ = "1.0.1"
+POLL_SECONDS = 180          # leitura automática
+MIN_INTERVAL = 60           # intervalo mínimo entre chamadas (inclui o "Atualizar agora")
+BACKOFF_FIRST = 300         # 1º 429 sem Retry-After: espera 5 min, dobrando até
+BACKOFF_MAX = 1800          # 30 min
+_rl = {"next": 0.0, "backoff": 0, "last": None}  # janela de rate limit + último resultado bom
 CREDS = os.path.expanduser("~/.claude/.credentials.json")
 PROJECTS = os.path.expanduser("~/.claude/projects")
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -38,12 +42,14 @@ TEXTS = {
            "style_rings": "Concentric rings", "style_worst": "Worst value", "relogin": "log in again",
            "in": "in", "resets": "resets", "err": "Could not read limits", "today": "Today",
            "tokens": "tokens (incl. cache)", "output": "output", "style": "Style",
-           "refresh": "Refresh now", "quit": "Quit"},
+           "refresh": "Refresh now", "quit": "Quit",
+           "rate_limited": "API rate limit (429), showing last values", "wait": "available in"},
     "pt": {"style_separate": "Separado (um ícone por limite)", "style_stacked": "Barras empilhadas",
            "style_rings": "Anéis concêntricos", "style_worst": "Pior valor", "relogin": "relogar",
            "in": "em", "resets": "reseta", "err": "Erro ao ler limites", "today": "Hoje",
            "tokens": "tokens (com cache)", "output": "saída", "style": "Estilo",
-           "refresh": "Atualizar agora", "quit": "Sair"},
+           "refresh": "Atualizar agora", "quit": "Sair",
+           "rate_limited": "Limite da API (429), mostrando os últimos valores", "wait": "liberado em"},
 }
 
 
@@ -167,7 +173,34 @@ def make_icon(key, name, pct):
     return fname
 
 
+def wait_seconds():
+    """Segundos até a próxima chamada permitida (0 = pode chamar)."""
+    import time
+    return max(0, int(_rl["next"] - time.time()))
+
+
 def fetch_limits():
+    """Lista de limites com rate limit: respeita Retry-After e faz backoff exponencial no 429.
+    Durante a espera devolve os últimos valores bons sem chamar a API."""
+    import time
+    if wait_seconds():
+        return _rl["last"], (_("rate_limited") if _rl["backoff"] else None)
+    limits, err = _fetch_limits()
+    now = time.time()
+    if err == "HTTP 429":
+        ra = _rl.pop("retry_after", None)
+        _rl["backoff"] = min(max(_rl["backoff"] * 2, BACKOFF_FIRST), BACKOFF_MAX)
+        _rl["next"] = now + (ra if ra else _rl["backoff"])
+        return _rl["last"], _("rate_limited")
+    _rl["next"] = now + MIN_INTERVAL
+    if limits is not None:
+        _rl["backoff"] = 0
+        _rl["last"] = limits
+        return limits, err
+    return _rl["last"], err
+
+
+def _fetch_limits():
     """Lista de limites [{key, name, pct, resets_at}] a partir do campo `limits`."""
     try:
         tok = json.load(open(CREDS))["claudeAiOauth"]["accessToken"]
@@ -179,6 +212,11 @@ def fetch_limits():
         with urllib.request.urlopen(req, timeout=15) as r:
             d = json.load(r)
     except urllib.error.HTTPError as e:
+        if e.code == 429:
+            try:
+                _rl["retry_after"] = int(e.headers.get("Retry-After") or 0) or None
+            except ValueError:
+                _rl["retry_after"] = None
         return None, _("relogin") if e.code == 401 else f"HTTP {e.code}"
     except Exception as e:  # rede, arquivo
         return None, type(e).__name__
@@ -284,6 +322,16 @@ def main_tray():
     inds = {}  # key -> {ind, menu, items, radios}
     state = {"style": load_style(), "last": None, "syncing": False}
 
+    refresh_items = []
+
+    def update_refresh():
+        w = wait_seconds()
+        label = _("refresh") if not w else f"{_('refresh')} ({_('wait')} {w // 60}:{w % 60:02d})"
+        for it in refresh_items:
+            it.set_label(label)
+            it.set_sensitive(not w)
+        return True
+
     def tick(*_):
         threading.Thread(target=lambda: GLib.idle_add(apply, snapshot()), daemon=True).start()
         return True
@@ -317,6 +365,7 @@ def main_tray():
         sub_item.set_submenu(sub)
         menu.append(sub_item)
         r = Gtk.MenuItem(label=_("refresh")); r.connect("activate", tick); menu.append(r)
+        refresh_items.append(r)
         q = Gtk.MenuItem(label=_("quit")); q.connect("activate", lambda *_: Gtk.main_quit()); menu.append(q)
         menu.show_all()
         ind.set_menu(menu)
@@ -340,8 +389,10 @@ def main_tray():
                f'<circle cx="8" cy="8" r="{r}" fill="none" stroke="{color(pct)}" stroke-width="{sw}" '
                f'stroke-linecap="round" stroke-dasharray="{dash:.2f} {circ:.2f}" transform="rotate(-90 8 8)"/></svg>')
         fname = _write_icon("row" + "".join(ch for ch in lim["key"] if ch.isalnum()), _sig([lim]), svg)
-        n = round(10 * min(pct or 0, 100) / 100)
-        label = f"{lim['name']}   {'▰' * n}{'▱' * (10 - n)}   {'?' if pct is None else f'{pct:.0f}%'} · {when}"
+        size = 10 if len(lim["name"]) <= 2 else 8  # nome longo (Fable) encurta a barra p/ alinhar o fim
+        n = round(size * min(pct or 0, 100) / 100)
+        label = (f"{lim['name']}   {'▰' * n}{'▱' * (size - n)}   "
+                 f"{'?' if pct is None else f'{pct:.0f}%'} · rst {when}")
         pb = GdkPixbuf.Pixbuf.new_from_file(os.path.join(ICON_DIR, fname + ".svg"))
         return Gtk.Image.new_from_pixbuf(pb), label
 
@@ -386,10 +437,12 @@ def main_tray():
         for k, d in inds.items():
             if k not in active:
                 d["ind"].set_status(AI.IndicatorStatus.PASSIVE)
+        update_refresh()
         return False
 
     tick()
     GLib.timeout_add_seconds(POLL_SECONDS, tick)
+    GLib.timeout_add_seconds(5, update_refresh)
     Gtk.main()
 
 

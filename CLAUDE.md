@@ -19,6 +19,8 @@ Single-file Python/GTK3 tray indicator (`src/claude-usage-tray`) showing Claude 
 
 - User-facing strings go through `_()` with keys in `TEXTS` (en + pt); English is the fallback.
 
+- Every API call goes through `fetch_limits()` (rate limit window in `_rl`); never call `_fetch_limits()` directly.
+
 ## Release
 1. Bump `__version__`, commit, tag `vX.Y.Z`.
 2. `scripts/build.sh`
