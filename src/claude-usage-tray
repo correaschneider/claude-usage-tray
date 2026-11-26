@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Uso do Claude na bandeja do GNOME.
+
+Rótulo: % do limite de 5 h e de 7 dias da assinatura (endpoint /api/oauth/usage, o mesmo
+do /usage do Claude Code, com o token OAuth de ~/.claude/.credentials.json — só leitura;
+não renova token: se der 401, mostra "relogar").
+Menu: horário de reset de cada janela + tokens de hoje somados dos transcripts
+(~/.claude/projects/**/*.jsonl), por modelo.
+
+Uso: claude-usage-tray             # bandeja
+     claude-usage-tray --once      # imprime e sai (sem GTK)
+     claude-usage-tray --version
+"""
+import glob
+import json
+import os
+import sys
+import threading
+import urllib.request
+from datetime import datetime, timezone
+
+__version__ = "1.0.0"
+POLL_SECONDS = 120
+CREDS = os.path.expanduser("~/.claude/.credentials.json")
+PROJECTS = os.path.expanduser("~/.claude/projects")
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+ICON_DIR = os.path.expanduser("~/.cache/claude-usage-tray")
+GREEN, YELLOW, RED, GREY = "#43a047", "#f9a825", "#e53935", "#757575"
+import locale
+
+try:
+    locale.setlocale(locale.LC_ALL, "")  # dia da semana no idioma do sistema
+except locale.Error:
+    pass
+_LANG = (os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "en")[:2]
+TEXTS = {
+    "en": {"style_separate": "Separate (one icon per limit)", "style_stacked": "Stacked bars",
+           "style_rings": "Concentric rings", "style_worst": "Worst value", "relogin": "log in again",
+           "in": "in", "resets": "resets", "err": "Could not read limits", "today": "Today",
+           "tokens": "tokens (incl. cache)", "output": "output", "style": "Style",
+           "refresh": "Refresh now", "quit": "Quit"},
+    "pt": {"style_separate": "Separado (um ícone por limite)", "style_stacked": "Barras empilhadas",
+           "style_rings": "Anéis concêntricos", "style_worst": "Pior valor", "relogin": "relogar",
+           "in": "em", "resets": "reseta", "err": "Erro ao ler limites", "today": "Hoje",
+           "tokens": "tokens (com cache)", "output": "saída", "style": "Estilo",
+           "refresh": "Atualizar agora", "quit": "Sair"},
+}
+
+
+def _(key):
+    return TEXTS.get(_LANG, TEXTS["en"]).get(key) or TEXTS["en"][key]
+
+
+CONFIG = os.path.expanduser("~/.config/claude-usage-tray.json")
+STYLES = [  # (id, rótulo no submenu)
+    ("separate", _("style_separate")),
+    ("stacked", _("style_stacked")),
+    ("rings", _("style_rings")),
+    ("worst", _("style_worst")),
+]
+
+
+def load_style():
+    try:
+        st = json.load(open(CONFIG)).get("style")
+    except Exception:
+        st = None
+    return st if st in dict(STYLES) else "rings"
+
+
+def save_style(st):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    json.dump({"style": st}, open(CONFIG, "w"))
+
+
+def _write_icon(tag, sig, svg):
+    """Grava o SVG com nome que muda a cada valor (o indicador faz cache pelo nome)."""
+    os.makedirs(ICON_DIR, exist_ok=True)
+    fname = f"cu-{tag}-{sig}"
+    path = os.path.join(ICON_DIR, fname + ".svg")
+    if not os.path.exists(path):
+        for old in glob.glob(os.path.join(ICON_DIR, f"cu-{tag}-*.svg")):
+            os.remove(old)
+        with open(path, "w") as f:
+            f.write(svg)
+    return fname
+
+
+def _ordered(limits):
+    """7d por fora/em cima, depois 5h, depois os por modelo."""
+    rank = {"7d": 0, "5h": 1}
+    return sorted(limits, key=lambda l: rank.get(l["name"], 2))
+
+
+def _sig(limits):
+    return "_".join("x" if l["pct"] is None else str(int(l["pct"])) for l in limits) or "none"
+
+
+def icon_stacked(limits):
+    ls = _ordered(limits)[:4]
+    w, bar, gap = 40, 4, 2
+    h = 22
+    top = (h - (len(ls) * bar + (len(ls) - 1) * gap)) / 2
+    parts = []
+    for i, l in enumerate(ls):
+        y = top + i * (bar + gap)
+        fill = max(round(w * min(l["pct"] or 0, 100) / 100), 1 if l["pct"] else 0)
+        parts.append(f'<rect x="0" y="{y}" width="{w}" height="{bar}" rx="2" fill="#ffffff33"/>'
+                     f'<rect x="0" y="{y}" width="{fill}" height="{bar}" rx="2" fill="{color(l["pct"])}"/>')
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">'
+           + "".join(parts) + "</svg>")
+    return _write_icon("stacked", _sig(ls), svg)
+
+
+def icon_rings(limits):
+    import math
+    ls = _ordered(limits)[:3]
+    size, sw = 22, 2.6
+    c = size / 2
+    radii = [9.6, 6.2, 2.8][:len(ls)]
+    parts = []
+    for r, l in zip(radii, ls):
+        circ = 2 * math.pi * r
+        dash = circ * min(l["pct"] or 0, 100) / 100
+        parts.append(f'<circle cx="{c}" cy="{c}" r="{r}" fill="none" stroke="#ffffff33" stroke-width="{sw}"/>'
+                     f'<circle cx="{c}" cy="{c}" r="{r}" fill="none" stroke="{color(l["pct"])}" stroke-width="{sw}" '
+                     f'stroke-linecap="round" stroke-dasharray="{dash:.2f} {circ:.2f}" '
+                     f'transform="rotate(-90 {c} {c})"/>')
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}">'
+           + "".join(parts) + "</svg>")
+    return _write_icon("rings", _sig(ls), svg)
+
+
+def icon_worst(limits):
+    known = [l for l in limits if l["pct"] is not None]
+    worst = max(known, key=lambda l: l["pct"]) if known else {"name": "Claude", "pct": None}
+    return make_icon("worst", worst["name"], worst["pct"])
+
+
+def color(pct):
+    if pct is None:
+        return GREY
+    return GREEN if pct <= 70 else YELLOW if pct <= 85 else RED
+
+
+def make_icon(key, name, pct):
+    """Barra horizontal com o texto dentro. Nome do arquivo muda a cada valor
+    porque o indicador faz cache do ícone pelo nome."""
+    os.makedirs(ICON_DIR, exist_ok=True)
+    tag = "".join(c for c in key if c.isalnum())
+    fname = f"cu-{tag}-{-1 if pct is None else int(pct)}"
+    path = os.path.join(ICON_DIR, fname + ".svg")
+    if not os.path.exists(path):
+        for old in glob.glob(os.path.join(ICON_DIR, f"cu-{tag}-*.svg")):
+            os.remove(old)
+        w, h = 72, 22
+        fill = round((w - 2) * min(pct or 0, 100) / 100)
+        text = f"{name} {'?' if pct is None else f'{pct:.0f}%'}"
+        c = color(pct)
+        with open(path, "w") as f:
+            f.write(
+                f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">'
+                f'<rect x="1" y="1" width="{w-2}" height="{h-2}" rx="4" fill="#00000055" stroke="{c}" stroke-width="1.5"/>'
+                f'<rect x="1" y="1" width="{fill}" height="{h-2}" rx="4" fill="{c}"/>'
+                f'<text x="{w/2}" y="{h/2+4.5}" text-anchor="middle" font-family="sans-serif" font-size="12.5" '
+                f'font-weight="bold" fill="#fff" stroke="#000" stroke-width="2.2" paint-order="stroke">{text}</text></svg>')
+    return fname
+
+
+def fetch_limits():
+    """Lista de limites [{key, name, pct, resets_at}] a partir do campo `limits`."""
+    try:
+        tok = json.load(open(CREDS))["claudeAiOauth"]["accessToken"]
+        req = urllib.request.Request(USAGE_URL, headers={
+            "Authorization": f"Bearer {tok}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": f"claude-usage-tray/{__version__}",
+        })
+        with urllib.request.urlopen(req, timeout=15) as r:
+            d = json.load(r)
+    except urllib.error.HTTPError as e:
+        return None, _("relogin") if e.code == 401 else f"HTTP {e.code}"
+    except Exception as e:  # rede, arquivo
+        return None, type(e).__name__
+    out = []
+    for lim in d.get("limits") or []:
+        model = ((lim.get("scope") or {}).get("model") or {}).get("display_name")
+        kind = lim.get("kind")
+        name = model or {"session": "5h", "weekly_all": "7d"}.get(kind, kind)
+        out.append({"key": f"{kind}-{model or ''}", "name": name,
+                    "pct": lim.get("percent"), "resets_at": lim.get("resets_at")})
+    return out, None
+
+
+_cache = {}  # path -> (mtime, size, {modelo: tokens}) só das linhas de hoje
+
+
+def tokens_today():
+    today = datetime.now().astimezone().date()
+    start = datetime.combine(today, datetime.min.time()).timestamp()
+    totals, seen = {}, set()
+    for path in glob.glob(f"{PROJECTS}/**/*.jsonl", recursive=True):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if st.st_mtime < start:
+            continue
+        c = _cache.get(path)
+        if not c or c[0] != st.st_mtime or c[1] != st.st_size or c[3] != today:
+            per, ids = {}, set()
+            with open(path, errors="ignore") as f:
+                for line in f:
+                    if '"usage"' not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                        m = d["message"]
+                        ts = datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00"))
+                    except Exception:
+                        continue
+                    if ts.astimezone().date() != today:
+                        continue
+                    mid = m.get("id") or d.get("uuid")
+                    if mid in ids:  # mensagem repartida em várias linhas
+                        continue
+                    ids.add(mid)
+                    u = m.get("usage") or {}
+                    n = sum(u.get(k) or 0 for k in ("input_tokens", "output_tokens",
+                            "cache_creation_input_tokens", "cache_read_input_tokens"))
+                    per.setdefault(m.get("model", "?"), [0, 0])
+                    per[m.get("model", "?")][0] += n
+                    per[m.get("model", "?")][1] += u.get("output_tokens") or 0
+            c = _cache[path] = (st.st_mtime, st.st_size, (per, ids), today)
+        per, ids = c[2]
+        for model, (n, out) in per.items():
+            t = totals.setdefault(model, [0, 0])
+            t[0] += n
+            t[1] += out
+    return totals
+
+
+def human(n):
+    for unit, div in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
+        if n >= div:
+            return f"{n / div:.1f}{unit}"
+    return str(n)
+
+
+def reset_str(iso):
+    if not iso:
+        return "?"
+    t = datetime.fromisoformat(iso).astimezone()
+    delta = t - datetime.now(timezone.utc)
+    h, rem = divmod(int(delta.total_seconds()), 3600)
+    when = t.strftime("%H:%M") if delta.days < 1 else t.strftime("%a %d/%m %H:%M")
+    return f"{when} ({_('in')} {h}h{rem // 60:02d})" if h < 48 else when
+
+
+def snapshot():
+    limits, err = fetch_limits()
+    toks = tokens_today()
+    lines = []
+    for lim in limits or []:
+        lines.append(f"{lim['name']}: {lim['pct']:.0f}% — {_('resets')} {reset_str(lim['resets_at'])}")
+    if err:
+        lines.append(f"{_('err')}: {err}")
+    total = sum(v[0] for v in toks.values())
+    lines.append(f"{_('today')}: {human(total)} {_('tokens')}")
+    for model, (n, out) in sorted(toks.items(), key=lambda kv: -kv[1][0]):
+        if model.startswith("<") or model == "?" or not n:
+            continue
+        lines.append(f"   {model}: {human(n)} · {_('output')} {human(out)}")
+    return limits, err, lines
+
+
+def main_tray():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("AyatanaAppIndicator3", "0.1")
+    from gi.repository import AyatanaAppIndicator3 as AI, GLib, Gtk
+
+    os.makedirs(ICON_DIR, exist_ok=True)
+    inds = {}  # key -> {ind, menu, items, radios}
+    state = {"style": load_style(), "last": None, "syncing": False}
+
+    def tick(*_):
+        threading.Thread(target=lambda: GLib.idle_add(apply, snapshot()), daemon=True).start()
+        return True
+
+    def on_style(item, st):
+        if state["syncing"] or not item.get_active() or st == state["style"]:
+            return
+        state["style"] = st
+        save_style(st)
+        if state["last"]:
+            apply(state["last"])
+
+    def indicator(key):
+        if key in inds:
+            return inds[key]
+        ind = AI.Indicator.new(f"claude-usage-{''.join(c for c in key if c.isalnum())}",
+                               "utilities-system-monitor-symbolic", AI.IndicatorCategory.APPLICATION_STATUS)
+        ind.set_icon_theme_path(ICON_DIR)
+        menu = Gtk.Menu()
+        menu.append(Gtk.SeparatorMenuItem())
+        sub_item = Gtk.MenuItem(label=_("style"))
+        sub = Gtk.Menu()
+        radios, group = {}, None
+        for st, label in STYLES:
+            rb = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            group = group or rb
+            rb.set_active(st == state["style"])
+            rb.connect("toggled", on_style, st)
+            sub.append(rb)
+            radios[st] = rb
+        sub_item.set_submenu(sub)
+        menu.append(sub_item)
+        r = Gtk.MenuItem(label=_("refresh")); r.connect("activate", tick); menu.append(r)
+        q = Gtk.MenuItem(label=_("quit")); q.connect("activate", lambda *_: Gtk.main_quit()); menu.append(q)
+        menu.show_all()
+        ind.set_menu(menu)
+        inds[key] = {"ind": ind, "menu": menu, "items": [], "radios": radios}
+        return inds[key]
+
+    def bar_image(lim):
+        from gi.repository import GdkPixbuf
+        pct = lim["pct"]
+        when = "?"
+        if lim.get("resets_at"):
+            t = datetime.fromisoformat(lim["resets_at"]).astimezone()
+            same = t.date() == datetime.now().astimezone().date()
+            when = t.strftime("%H:%M") if same else t.strftime("%a %H:%M")
+        import math
+        r, sw, sz = 5.5, 2.6, 16
+        circ = 2 * math.pi * r
+        dash = circ * min(pct or 0, 100) / 100
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{sz}" height="{sz}" viewBox="0 0 {sz} {sz}">'
+               f'<circle cx="8" cy="8" r="{r}" fill="none" stroke="#ffffff33" stroke-width="{sw}"/>'
+               f'<circle cx="8" cy="8" r="{r}" fill="none" stroke="{color(pct)}" stroke-width="{sw}" '
+               f'stroke-linecap="round" stroke-dasharray="{dash:.2f} {circ:.2f}" transform="rotate(-90 8 8)"/></svg>')
+        fname = _write_icon("row" + "".join(ch for ch in lim["key"] if ch.isalnum()), _sig([lim]), svg)
+        n = round(10 * min(pct or 0, 100) / 100)
+        label = f"{lim['name']}   {'▰' * n}{'▱' * (10 - n)}   {'?' if pct is None else f'{pct:.0f}%'} · {when}"
+        pb = GdkPixbuf.Pixbuf.new_from_file(os.path.join(ICON_DIR, fname + ".svg"))
+        return Gtk.Image.new_from_pixbuf(pb), label
+
+    def fill_menu(d, lines):
+        for it in d["items"]:
+            d["menu"].remove(it)
+        d["items"] = []
+        limits = (state["last"][0] if state["last"] else None) or []
+        for i, line in enumerate(lines):
+            if i < len(limits):
+                lim = limits[i]
+                img, label = bar_image(lim)
+                it = Gtk.ImageMenuItem(label=label)
+                it.set_image(img); it.set_always_show_image(True)
+            else:
+                it = Gtk.MenuItem(label=line)
+            it.set_sensitive(False)
+            d["menu"].insert(it, i); it.show(); d["items"].append(it)
+        state["syncing"] = True  # mantém o rádio certo marcado em todos os ícones
+        d["radios"][state["style"]].set_active(True)
+        state["syncing"] = False
+
+    def apply(result):
+        state["last"] = result
+        limits, err, lines = result
+        shown = limits if limits else [{"key": "erro", "name": "Claude", "pct": None}]
+        st = state["style"]
+        if st == "separate":
+            active = {}
+            for lim in shown:
+                active[lim["key"]] = (make_icon(lim["key"], lim["name"], lim["pct"]), lim["name"])
+        else:
+            maker = {"stacked": icon_stacked, "rings": icon_rings, "worst": icon_worst}[st]
+            desc = " · ".join(f"{l['name']} {'?' if l['pct'] is None else f'{l['pct']:.0f}%'}" for l in shown)
+            active = {f"unified-{st}": (maker(shown), desc)}
+        for key, (icon, desc) in active.items():
+            d = indicator(key)
+            d["ind"].set_icon_full(icon, desc)
+            d["ind"].set_title(desc)
+            d["ind"].set_status(AI.IndicatorStatus.ACTIVE)
+            fill_menu(d, lines)
+        for k, d in inds.items():
+            if k not in active:
+                d["ind"].set_status(AI.IndicatorStatus.PASSIVE)
+        return False
+
+    tick()
+    GLib.timeout_add_seconds(POLL_SECONDS, tick)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    if "--version" in sys.argv:
+        print(__version__)
+    elif "--once" in sys.argv:
+        limits, err, lines = snapshot()
+        for lim in limits or []:
+            print(make_icon(lim["key"], lim["name"], lim["pct"]), color(lim["pct"]))
+        if limits:
+            print(icon_stacked(limits), icon_rings(limits), icon_worst(limits))
+        print("\n".join(lines))
+    else:
+        main_tray()

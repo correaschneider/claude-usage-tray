@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Claude Usage Tray
+Comment=Claude subscription limits (5h / 7d / per model) in the system tray
+Exec=claude-usage-tray
+Icon=claude-usage-tray
+Categories=Utility;Monitor;
+Terminal=false
+X-GNOME-Autostart-enabled=true

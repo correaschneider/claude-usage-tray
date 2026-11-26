@@ -1,0 +1,13 @@
+Package: claude-usage-tray
+Version: @VERSION@
+Section: utils
+Priority: optional
+Architecture: all
+Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1
+Recommends: gnome-shell-extension-appindicator
+Maintainer: Pedro Schneider <noreply@users.noreply.github.com>
+Homepage: https://github.com/correaschneider/claude-usage-tray
+Description: Claude subscription usage in the system tray
+ Shows the 5-hour, 7-day and per-model limits of a Claude subscription
+ (the same numbers as /usage in Claude Code) plus today's token count,
+ as a tray indicator with four display styles.

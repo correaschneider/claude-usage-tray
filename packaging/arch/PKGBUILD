@@ -1,0 +1,19 @@
+pkgname=claude-usage-tray
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Claude subscription usage in the system tray"
+arch=('any')
+url="https://github.com/correaschneider/claude-usage-tray"
+license=('MIT')
+depends=('python' 'python-gobject' 'gtk3' 'libayatana-appindicator')
+source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 src/$pkgname "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 data/$pkgname.desktop "$pkgdir/usr/share/applications/$pkgname.desktop"
+  install -Dm644 data/$pkgname.desktop "$pkgdir/etc/xdg/autostart/$pkgname.desktop"
+  install -Dm644 data/$pkgname.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
